@@ -112,6 +112,8 @@ async def generate_content(
             "api_format": "gemini",
             "client_ip": request.client.host if request.client else "",
             "client_model": model,
+            "api_key_id": getattr(request.state, "api_key_id", None),
+            "api_key_name": getattr(request.state, "api_key_name", ""),
         },
     )
 
@@ -164,6 +166,8 @@ async def stream_generate_content(
         "api_format": "gemini",
         "client_ip": request.client.host if request.client else "",
         "client_model": model,
+        "api_key_id": getattr(request.state, "api_key_id", None),
+        "api_key_name": getattr(request.state, "api_key_name", ""),
     }
 
     # ========== 流式抗截断生成器 ==========

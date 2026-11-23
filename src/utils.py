@@ -1,4 +1,7 @@
 from typing import Optional
+import asyncio
+import secrets
+import time
 
 from config import get_api_password, get_panel_password
 from fastapi import Depends, HTTPException, Header, Query, Request, status
@@ -165,17 +168,80 @@ async def authenticate_flexible(
             headers={"WWW-Authenticate": "Bearer"},
         )
     
-    # 验证 token（支持逗号分隔的多个 API Key）
-    valid_keys = [k.strip() for k in str(password).split(",") if k.strip()]
-    if token not in valid_keys:
-        log.debug(f"Authentication failed using {auth_method}")
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="密码错误"
-        )
-    
+    # 优先检查数据库 api_keys 缓存（支持网页分发、名称/备注、启用/禁用与用量统计）
+    matched_key_id = None
+    matched_key_name = ""
+    try:
+        from src.storage.database import get_database
+        database = await get_database()
+        key_info = database.lookup_cached_api_key(token)
+        if key_info is not None:
+            if not key_info.get("enabled", True):
+                log.debug(f"Authentication failed: disabled API key ({auth_method})")
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="API Key 已被禁用"
+                )
+            matched_key_id = key_info.get("id")
+            matched_key_name = key_info.get("name") or ""
+        else:
+            # 兜底兼容环境变量/配置中的 API_PASSWORD（逗号分隔）
+            valid_keys = [k.strip() for k in str(password).split(",") if k.strip()]
+            if token not in valid_keys:
+                log.debug(f"Authentication failed using {auth_method}")
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="密码错误"
+                )
+            matched_key_name = "API_PASSWORD"
+    except HTTPException:
+        raise
+    except Exception as e:
+        log.warning(f"API Key 数据库校验异常，回退环境变量校验: {e}")
+        valid_keys = [k.strip() for k in str(password).split(",") if k.strip()]
+        if token not in valid_keys:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="密码错误"
+            )
+        matched_key_name = "API_PASSWORD"
+
+    if hasattr(request, "state"):
+        request.state.api_key_id = matched_key_id
+        request.state.api_key_name = matched_key_name
+
+    if matched_key_id is not None:
+        _schedule_touch_api_key(matched_key_id)
+
     log.debug(f"Authentication successful using {auth_method}")
     return token
+
+
+_last_key_touch: dict[int, float] = {}
+_KEY_TOUCH_INTERVAL = 30.0
+
+
+def _schedule_touch_api_key(key_id: int) -> None:
+    """节流异步更新 API Key 最后使用时间，避免每次请求写库"""
+    now = time.time()
+    if now - _last_key_touch.get(key_id, 0.0) < _KEY_TOUCH_INTERVAL:
+        return
+    _last_key_touch[key_id] = now
+
+    async def _touch():
+        from src.storage.database import get_database
+        db = await get_database()
+        await db.touch_api_key_last_used(key_id, now)
+
+    try:
+        asyncio.get_running_loop().create_task(_touch())
+    except RuntimeError:
+        pass
+
+
+def generate_api_key(prefix: str = "sk-") -> str:
+    """生成高强度随机 API Key"""
+    return f"{prefix}{secrets.token_hex(16)}"
 
 
 # 为了保持向后兼容，保留旧函数名作为别名

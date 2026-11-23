@@ -128,6 +128,8 @@ class UsageLog(Base):
     upstream_model_name: Mapped[str] = mapped_column(String(128), default="")   # 后端实际使用的真实模型名（映射后）
     credential_email: Mapped[str] = mapped_column(String(320), default="")
     is_stream: Mapped[bool] = mapped_column(Boolean, default=False)
+    api_key_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    api_key_name: Mapped[str] = mapped_column(String(128), default="")
 
     # 结果
     status_code: Mapped[int] = mapped_column(Integer, default=0)
@@ -149,6 +151,25 @@ class UsageLog(Base):
     __table_args__ = (
         Index("idx_ul_created_model", "created_at", "model_name"),
         Index("idx_ul_created_email", "created_at", "credential_email"),
+        Index("idx_ul_created_apikey", "created_at", "api_key_id"),
+    )
+
+
+class ApiKey(Base):
+    """分发给客户端的 API Key 表"""
+    __tablename__ = "api_keys"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(String(128), default="")
+    key_value: Mapped[str] = mapped_column(String(256), unique=True, nullable=False)
+    note: Mapped[str] = mapped_column(Text, default="")
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[float] = mapped_column(Float, default=time.time)
+    updated_at: Mapped[float] = mapped_column(Float, default=time.time, onupdate=time.time)
+    last_used_at: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+
+    __table_args__ = (
+        Index("idx_ak_enabled", "enabled"),
     )
 
 
@@ -252,6 +273,9 @@ class Database:
         # 内存配置缓存
         self._config_cache: Dict[str, Any] = {}
         self._config_loaded = False
+        # 内存 API Key 缓存 {key_value: {"id": int, "name": str, "enabled": bool}}
+        self._api_keys_cache: Dict[str, Dict[str, Any]] = {}
+        self._api_keys_loaded = False
 
     # ---------- 初始化 ----------
 
@@ -340,6 +364,7 @@ class Database:
 
             # 加载配置缓存
             await self._load_config_cache()
+            await self._load_api_keys_cache()
 
             log.info(f"Database initialized (backend={self._backend_type})")
 
@@ -990,6 +1015,8 @@ class Database:
                     cached_tokens=int(entry.get("cached_tokens", 0) or 0),
                     error_message=str(entry.get("error_message", ""))[:2000],
                     request_log_file=str(entry.get("request_log_file", ""))[:512],
+                    api_key_id=entry.get("api_key_id"),
+                    api_key_name=str(entry.get("api_key_name", ""))[:128],
                 ))
                 return True
         except SQLAlchemyError as e:
@@ -1008,6 +1035,7 @@ class Database:
         status: str = "all",  # all / success / error
         is_stream: Optional[bool] = None,
         status_code: Optional[int] = None,
+        api_key_id: Optional[int] = None,
     ) -> Tuple[List[Dict[str, Any]], int]:
         """分页查询请求日志，返回 (日志列表, 总数)，新 -> 旧"""
         stmt = select(UsageLog)
@@ -1040,6 +1068,9 @@ class Database:
         if is_stream is not None:
             stmt = stmt.where(UsageLog.is_stream.is_(is_stream))
             count_stmt = count_stmt.where(UsageLog.is_stream.is_(is_stream))
+        if api_key_id is not None:
+            stmt = stmt.where(UsageLog.api_key_id == api_key_id)
+            count_stmt = count_stmt.where(UsageLog.api_key_id == api_key_id)
 
         async with self.session() as s:
             total = (await s.execute(count_stmt)).scalar() or 0
@@ -1075,6 +1106,8 @@ class Database:
                 "cached_tokens": r.cached_tokens or 0,
                 "error_message": r.error_message or "",
                 "request_log_file": r.request_log_file or "",
+                "api_key_id": r.api_key_id,
+                "api_key_name": r.api_key_name or "",
             }
             for r in rows
         ]
@@ -1087,6 +1120,7 @@ class Database:
         model_name: str = "",
         credential_email: str = "",
         api_format: str = "",
+        api_key_id: Optional[int] = None,
     ) -> Dict[str, Any]:
         """聚合统计：总请求数 / 成功数 / 失败数 / token 汇总 / 平均耗时 / 每模型聚合"""
         conditions = []
@@ -1100,6 +1134,8 @@ class Database:
             conditions.append(UsageLog.credential_email == credential_email)
         if api_format:
             conditions.append(UsageLog.api_format == api_format)
+        if api_key_id is not None:
+            conditions.append(UsageLog.api_key_id == api_key_id)
 
         success_cond = func.cast(UsageLog.success, Integer).label("success_int")
 
@@ -1152,6 +1188,243 @@ class Database:
                 {"ts": before_timestamp},
             )
             return result.rowcount or 0
+
+    # ---------- API Key 管理 ----------
+
+    async def _load_api_keys_cache(self) -> None:
+        async with self.session() as s:
+            rows = (await s.scalars(select(ApiKey))).all()
+            self._api_keys_cache = {
+                r.key_value: {
+                    "id": r.id,
+                    "name": r.name or "",
+                    "enabled": bool(r.enabled),
+                }
+                for r in rows
+            }
+            self._api_keys_loaded = True
+            log.debug(f"Loaded {len(self._api_keys_cache)} API keys")
+
+    async def reload_api_keys_cache(self) -> None:
+        self._ensure_initialized()
+        await self._load_api_keys_cache()
+
+    async def seed_api_keys_if_empty(self, raw_password: str) -> int:
+        """首次无记录时，将现有环境变量/配置中的 API_PASSWORD（支持逗号分隔）导入 api_keys 表。"""
+        self._ensure_initialized()
+        keys = [k.strip() for k in str(raw_password or "").split(",") if k.strip()]
+        if not keys:
+            return 0
+        async with self.session() as s:
+            existing_count = (await s.execute(select(func.count()).select_from(ApiKey))).scalar() or 0
+            if existing_count > 0:
+                return 0
+            now = time.time()
+            for idx, k in enumerate(keys, 1):
+                name = "主 Key (历史)" if idx == 1 else f"Key #{idx}"
+                s.add(ApiKey(
+                    name=name,
+                    key_value=k,
+                    note="从 API_PASSWORD 自动迁移",
+                    enabled=True,
+                    created_at=now,
+                    updated_at=now,
+                ))
+        await self._load_api_keys_cache()
+        log.info(f"已从 API_PASSWORD 自动迁移 {len(keys)} 个 API Key 到数据库")
+        return len(keys)
+
+    async def sync_env_api_keys(self, raw_password: str) -> int:
+        """将 API_PASSWORD 中尚未存在于 api_keys 表的 Key 补充入库（用于保留环境兼容；已存在或被禁用则不改其启用状态）。"""
+        self._ensure_initialized()
+        keys = [k.strip() for k in str(raw_password or "").split(",") if k.strip()]
+        if not keys:
+            return 0
+        added = 0
+        async with self.session() as s:
+            existing_rows = (await s.scalars(select(ApiKey.key_value))).all()
+            existing_set = set(existing_rows)
+            now = time.time()
+            for idx, k in enumerate(keys, 1):
+                if k in existing_set:
+                    continue
+                name = "主 Key (环境变量)" if idx == 1 else f"环境变量 Key #{idx}"
+                s.add(ApiKey(
+                    name=name,
+                    key_value=k,
+                    note="来自 API_PASSWORD 环境变量",
+                    enabled=True,
+                    created_at=now,
+                    updated_at=now,
+                ))
+                existing_set.add(k)
+                added += 1
+        if added > 0:
+            await self._load_api_keys_cache()
+        return added
+
+    def lookup_cached_api_key(self, token: str) -> Optional[Dict[str, Any]]:
+        """从内存缓存查找 API Key（不区分启用状态，调用方检查 enabled）"""
+        if not self._api_keys_loaded:
+            return None
+        info = self._api_keys_cache.get(token)
+        return dict(info) if info is not None else None
+
+    async def touch_api_key_last_used(self, key_id: int, ts: Optional[float] = None) -> None:
+        """更新 API Key 最后使用时间"""
+        try:
+            async with self.session() as s:
+                row = await s.get(ApiKey, key_id)
+                if row:
+                    row.last_used_at = ts or time.time()
+        except SQLAlchemyError as e:
+            log.debug(f"更新 API Key last_used_at 失败: {e}")
+
+    async def list_api_keys_with_stats(self) -> List[Dict[str, Any]]:
+        """列出所有 API Key 及 usage_log 聚合统计"""
+        async with self.session() as s:
+            rows = (
+                await s.scalars(select(ApiKey).order_by(ApiKey.id.asc()))
+            ).all()
+
+            success_cond = func.cast(UsageLog.success, Integer)
+            agg_rows = (
+                await s.execute(
+                    select(
+                        UsageLog.api_key_id.label("api_key_id"),
+                        func.count().label("total_requests"),
+                        func.coalesce(func.sum(success_cond), 0).label("success_count"),
+                        func.coalesce(func.sum(UsageLog.prompt_tokens), 0).label("prompt_tokens"),
+                        func.coalesce(func.sum(UsageLog.completion_tokens), 0).label("completion_tokens"),
+                        func.coalesce(func.sum(UsageLog.total_tokens), 0).label("total_tokens"),
+                        func.coalesce(func.sum(UsageLog.cached_tokens), 0).label("cached_tokens"),
+                        func.max(UsageLog.created_at).label("last_log_at"),
+                    )
+                    .where(UsageLog.api_key_id.is_not(None))
+                    .group_by(UsageLog.api_key_id)
+                )
+            ).all()
+
+        stats_map = {
+            a.api_key_id: {
+                "total_requests": int(a.total_requests or 0),
+                "success_count": int(a.success_count or 0),
+                "error_count": int((a.total_requests or 0) - (a.success_count or 0)),
+                "prompt_tokens": int(a.prompt_tokens or 0),
+                "completion_tokens": int(a.completion_tokens or 0),
+                "total_tokens": int(a.total_tokens or 0),
+                "cached_tokens": int(a.cached_tokens or 0),
+                "last_log_at": a.last_log_at,
+            }
+            for a in agg_rows
+        }
+
+        empty_stats = {
+            "total_requests": 0,
+            "success_count": 0,
+            "error_count": 0,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+            "cached_tokens": 0,
+            "last_log_at": None,
+        }
+
+        items = []
+        for r in rows:
+            st = stats_map.get(r.id, empty_stats)
+            items.append({
+                "id": r.id,
+                "name": r.name or "",
+                "key_value": r.key_value,
+                "note": r.note or "",
+                "enabled": bool(r.enabled),
+                "created_at": r.created_at,
+                "updated_at": r.updated_at,
+                "last_used_at": r.last_used_at or st["last_log_at"],
+                "stats": st,
+            })
+        return items
+
+    async def create_api_key(
+        self,
+        *,
+        name: str,
+        key_value: str,
+        note: str = "",
+        enabled: bool = True,
+    ) -> Dict[str, Any]:
+        """创建新 API Key"""
+        now = time.time()
+        async with self.session() as s:
+            existing = await s.scalar(select(ApiKey).where(ApiKey.key_value == key_value))
+            if existing:
+                raise ValueError("该 API Key 已存在")
+            row = ApiKey(
+                name=name,
+                key_value=key_value,
+                note=note,
+                enabled=enabled,
+                created_at=now,
+                updated_at=now,
+            )
+            s.add(row)
+            await s.flush()
+            row_id = row.id
+        await self._load_api_keys_cache()
+        return {
+            "id": row_id,
+            "name": name,
+            "key_value": key_value,
+            "note": note,
+            "enabled": enabled,
+            "created_at": now,
+            "updated_at": now,
+            "last_used_at": None,
+        }
+
+    async def update_api_key(
+        self,
+        key_id: int,
+        *,
+        name: Optional[str] = None,
+        note: Optional[str] = None,
+        enabled: Optional[bool] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """更新 API Key 元数据/启用状态"""
+        async with self.session() as s:
+            row = await s.get(ApiKey, key_id)
+            if not row:
+                return None
+            if name is not None:
+                row.name = name
+            if note is not None:
+                row.note = note
+            if enabled is not None:
+                row.enabled = enabled
+            row.updated_at = time.time()
+            result = {
+                "id": row.id,
+                "name": row.name or "",
+                "key_value": row.key_value,
+                "note": row.note or "",
+                "enabled": bool(row.enabled),
+                "created_at": row.created_at,
+                "updated_at": row.updated_at,
+                "last_used_at": row.last_used_at,
+            }
+        await self._load_api_keys_cache()
+        return result
+
+    async def delete_api_key(self, key_id: int) -> bool:
+        """删除指定 API Key"""
+        async with self.session() as s:
+            row = await s.get(ApiKey, key_id)
+            if not row:
+                return False
+            await s.delete(row)
+        await self._load_api_keys_cache()
+        return True
 
     # ---------- 后端信息 ----------
 

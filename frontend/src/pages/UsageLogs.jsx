@@ -40,7 +40,7 @@ function formatMaybeJson(text) {
   }
 }
 
-export default function UsageLogs() {
+export default function UsageLogs({ initialKeyId = null, onClearInitialKey }) {
   const [items, setItems] = useState([]);
   const [total, setTotal] = useState(0);
   const [stats, setStats] = useState(null);
@@ -50,6 +50,8 @@ export default function UsageLogs() {
   const [formatFilter, setFormatFilter] = useState("");
   const [modelFilter, setModelFilter] = useState("");
   const [statusCodeFilter, setStatusCodeFilter] = useState("");
+  const [apiKeyFilter, setApiKeyFilter] = useState(() => (initialKeyId ? String(initialKeyId) : ""));
+  const [apiKeyOptions, setApiKeyOptions] = useState([]);
   const [loading, setLoading] = useState(true);
   const [clearing, setClearing] = useState(false);
   const [message, setMessage] = useState(null);
@@ -60,6 +62,21 @@ export default function UsageLogs() {
 
   // 时间范围（小时）
   const [rangeHours, setRangeHours] = useState(24);
+  useEffect(() => {
+    if (initialKeyId) {
+      setApiKeyFilter(String(initialKeyId));
+      setPage(1);
+      onClearInitialKey?.();
+    }
+  }, [initialKeyId, onClearInitialKey]);
+
+  useEffect(() => {
+    api
+      .get("/api-keys/list")
+      .then((res) => setApiKeyOptions(res.data.items || []))
+      .catch(() => {});
+  }, []);
+
 
   const fetchLogs = useCallback(async () => {
     setLoading(true);
@@ -73,6 +90,7 @@ export default function UsageLogs() {
       if (modelFilter.trim()) params.model_name = modelFilter.trim();
       const code = parseInt(statusCodeFilter, 10);
       if (statusCodeFilter.trim() !== "" && Number.isInteger(code)) params.status_code = code;
+      if (apiKeyFilter) params.api_key_id = Number(apiKeyFilter);
       if (rangeHours > 0) params.start_timestamp = Math.floor(Date.now() / 1000) - rangeHours * 3600;
 
       const res = await api.get("/usage-logs/list", { params });
@@ -83,7 +101,7 @@ export default function UsageLogs() {
     } finally {
       setLoading(false);
     }
-  }, [page, pageSize, statusFilter, formatFilter, modelFilter, statusCodeFilter, rangeHours]);
+  }, [page, pageSize, statusFilter, formatFilter, modelFilter, statusCodeFilter, apiKeyFilter, rangeHours]);
 
   const fetchStats = useCallback(async () => {
     try {
@@ -91,12 +109,13 @@ export default function UsageLogs() {
       if (rangeHours > 0) params.start_timestamp = Math.floor(Date.now() / 1000) - rangeHours * 3600;
       if (formatFilter) params.api_format = formatFilter;
       if (modelFilter.trim()) params.model_name = modelFilter.trim();
+      if (apiKeyFilter) params.api_key_id = Number(apiKeyFilter);
       const res = await api.get("/usage-logs/stats", { params });
       setStats(res.data);
     } catch (err) {
       /* 统计失败不阻塞 */
     }
-  }, [rangeHours, formatFilter, modelFilter]);
+  }, [rangeHours, formatFilter, modelFilter, apiKeyFilter]);
 
   useEffect(() => {
     fetchLogs();
@@ -288,6 +307,15 @@ export default function UsageLogs() {
             { value: "anthropic", label: "Claude" },
           ]}
         />
+        <Select
+          value={apiKeyFilter}
+          onChange={(v) => { setApiKeyFilter(v); setPage(1); }}
+          className="w-full sm:w-40"
+          options={[
+            { value: "", label: "Key: 全部" },
+            ...apiKeyOptions.map((k) => ({ value: String(k.id), label: k.name || `Key #${k.id}` })),
+          ]}
+        />
         <input
           value={modelFilter}
           onChange={(e) => { setModelFilter(e.target.value); setPage(1); }}
@@ -343,6 +371,7 @@ export default function UsageLogs() {
                   <div className="text-xs text-gray-500 mt-1 flex flex-wrap gap-x-3 gap-y-0.5">
                     <span className="flex items-center gap-1"><Clock size={11} />{formatTime(item.created_at)}</span>
                     <span>{(item.use_time || 0).toFixed(1)}s</span>
+                    {item.api_key_name && <span className="text-purple-400/90">Key: {item.api_key_name}</span>}
                     <span>{item.credential_email || "-"}</span>
                   </div>
                 </div>
@@ -405,6 +434,7 @@ export default function UsageLogs() {
                 ["请求模型", detail.model_name || "-"],
                 ["真实模型", detail.upstream_model_name || detail.model_name || "-"],
                 ["凭证", detail.credential_email || "-"],
+                ["API Key", detail.api_key_name || "-"],
                 ["流式", detail.is_stream ? "是" : "否"],
                 ["耗时", `${(detail.use_time || 0).toFixed(2)}s`],
                 ["Prompt Tokens", String(detail.prompt_tokens)],

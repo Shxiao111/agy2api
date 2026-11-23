@@ -610,6 +610,8 @@ def _base_log_entry(
         "model_name": ctx.get("client_model") or model_name,
         "upstream_model_name": model_name,
         "credential_email": email,
+        "api_key_id": ctx.get("api_key_id"),
+        "api_key_name": ctx.get("api_key_name", ""),
         "is_stream": is_stream,
     }
 

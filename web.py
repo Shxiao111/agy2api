@@ -41,6 +41,9 @@ async def lifespan(app: FastAPI):
     try:
         from src.storage.database import get_database
         await get_database()
+        db = await get_database()
+        env_api_pw = await config.get_api_password()
+        await db.sync_env_api_keys(env_api_pw)
         log.info("数据库连接就绪")
     except Exception as e:
         log.error(f"数据库初始化失败: {e}")

@@ -122,6 +122,8 @@ async def messages(
         "api_format": "anthropic",
         "client_ip": request.client.host if request.client else "",
         "client_model": claude_request.model,
+        "api_key_id": getattr(request.state, "api_key_id", None),
+        "api_key_name": getattr(request.state, "api_key_name", ""),
     }
 
     # ========== 非流式请求 ==========

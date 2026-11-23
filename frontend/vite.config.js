@@ -25,6 +25,10 @@ export default defineConfig({
         target: "http://localhost:7861",
         changeOrigin: true,
       },
+      "/api-keys": {
+        target: "http://localhost:7861",
+        changeOrigin: true,
+      },
       "/logs": {
         target: "http://localhost:7861",
         changeOrigin: true,

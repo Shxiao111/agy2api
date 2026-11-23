@@ -36,6 +36,7 @@ async def get_usage_logs(
     status: str = "all",
     is_stream: Optional[bool] = None,
     status_code: Optional[int] = None,
+    api_key_id: Optional[int] = None,
 ):
     """分页查询请求日志（新 -> 旧）"""
     try:
@@ -58,6 +59,7 @@ async def get_usage_logs(
             status=status,
             is_stream=is_stream,
             status_code=status_code,
+            api_key_id=api_key_id,
         )
         return JSONResponse(content={"items": items, "total": total})
     except HTTPException:
@@ -75,6 +77,7 @@ async def get_usage_stats(
     model_name: str = "",
     credential_email: str = "",
     api_format: str = "",
+    api_key_id: Optional[int] = None,
 ):
     """聚合统计：请求数 / 成功失败 / token 汇总 / 平均耗时 / 每模型分布"""
     try:
@@ -87,6 +90,7 @@ async def get_usage_stats(
             model_name=model_name.strip(),
             credential_email=credential_email.strip(),
             api_format=api_format.strip(),
+            api_key_id=api_key_id,
         )
         return JSONResponse(content=stats)
     except Exception as e:

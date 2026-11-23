@@ -247,3 +247,16 @@ class CredFileBatchActionRequest(BaseModel):
 
 class ConfigSaveRequest(BaseModel):
     config: dict
+
+
+class ApiKeyCreateRequest(BaseModel):
+    name: str = ""
+    note: str = ""
+    key_value: Optional[str] = None
+    enabled: bool = True
+
+
+class ApiKeyUpdateRequest(BaseModel):
+    name: Optional[str] = None
+    note: Optional[str] = None
+    enabled: Optional[bool] = None
