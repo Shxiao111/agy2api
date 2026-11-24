@@ -683,6 +683,18 @@ class Database:
                 }
             return states
 
+    async def get_enabled_credential_emails(self) -> List[str]:
+        """获取所有启用凭证的 email 列表（轻量查询，仅取主键列）。"""
+        async with self.session() as s:
+            rows = (
+                await s.execute(
+                    select(AntigravityCredential.email)
+                    .where(AntigravityCredential.disabled == False)  # noqa: E712
+                    .order_by(AntigravityCredential.id)
+                )
+            ).scalars().all()
+            return [email for email in rows if email]
+
     async def get_enabled_credentials_models_info(self) -> Tuple[List[str], List[str]]:
         """
         获取所有启用凭证的模型并集与尚未探测模型列表的启用凭证 email 列表。

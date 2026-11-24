@@ -16,6 +16,7 @@ from fastapi import Response
 from config import (
     get_antigravity_api_url,
     get_auto_ban_error_codes,
+    get_model_refresh_interval,
     get_request_log_enabled,
     get_request_log_error_codes,
     get_usage_log_enabled,
@@ -682,8 +683,8 @@ async def stream_request(
     # 凭证亲和: 从请求内容派生会话 key
     session_key = _derive_session_key(model_name, body)
 
-    # 1. 获取有效凭证
-    cred_result = await get_valid_credential(
+    # 1. 获取有效凭证（若旧 supported_models 缓存未包含新模型，按需刷新一次再重试）
+    cred_result = await _get_valid_credential_with_model_refresh(
         model_name=model_name, session_key=session_key
     )
 
@@ -1143,8 +1144,8 @@ async def non_stream_request(
     # 凭证亲和: 从请求内容派生会话 key
     session_key = _derive_session_key(model_name, body)
 
-    # 1. 获取有效凭证
-    cred_result = await get_valid_credential(
+    # 1. 获取有效凭证（若旧 supported_models 缓存未包含新模型，按需刷新一次再重试）
+    cred_result = await _get_valid_credential_with_model_refresh(
         model_name=model_name, session_key=session_key
     )
 
@@ -1556,6 +1557,172 @@ async def refresh_credential_models(
         await update_credential_state(email, {"supported_models": models})
         log.info(f"[ANTIGRAVITY] 已更新凭证 {email} 支持的模型列表 ({len(models)} 个)")
     return models
+
+
+# 凭证模型列表自动刷新状态（单飞锁按事件循环绑定，避免多事件循环测试冲突）
+_models_refresh_lock: Optional[asyncio.Lock] = None
+_models_refresh_lock_loop: Optional[asyncio.AbstractEventLoop] = None
+_models_refresh_task: Optional[asyncio.Task] = None
+_last_models_refresh_ts: float = 0.0
+_last_models_refresh_success_ts: float = 0.0
+# 未知模型按需刷新的最小间隔（秒），防止错误模型名反复触发全量探测
+_ON_DEMAND_MODEL_REFRESH_COOLDOWN: float = 300.0
+
+
+def _get_models_refresh_lock() -> asyncio.Lock:
+    global _models_refresh_lock, _models_refresh_lock_loop
+    loop = asyncio.get_running_loop()
+    if _models_refresh_lock is None or _models_refresh_lock_loop is not loop:
+        _models_refresh_lock = asyncio.Lock()
+        _models_refresh_lock_loop = loop
+    return _models_refresh_lock
+
+
+def _reset_models_refresh_state() -> None:
+    """重置模型列表自动刷新内存状态（供测试使用）。"""
+    global _models_refresh_lock, _models_refresh_lock_loop, _models_refresh_task
+    global _last_models_refresh_ts, _last_models_refresh_success_ts
+    _models_refresh_lock = None
+    _models_refresh_lock_loop = None
+    _models_refresh_task = None
+    _last_models_refresh_ts = 0.0
+    _last_models_refresh_success_ts = 0.0
+
+
+async def refresh_all_enabled_credentials_models(
+    *,
+    concurrency: int = 5,
+    min_interval: float = 0.0,
+    reason: str = "manual",
+) -> Dict[str, int]:
+    """
+    并发刷新所有启用凭证的 supported_models 并写入数据库。
+
+    - 受单飞锁保护，避免启动/定时/按需并发重复拉取上游；
+    - min_interval > 0 时，若距上次刷新完成未满该秒数则直接跳过。
+    """
+    global _last_models_refresh_ts, _last_models_refresh_success_ts
+
+    lock = _get_models_refresh_lock()
+    async with lock:
+        now = time.monotonic()
+        if (
+            min_interval > 0
+            and _last_models_refresh_ts > 0
+            and (now - _last_models_refresh_ts) < min_interval
+        ):
+            return {"total": 0, "refreshed": 0, "failed": 0, "skipped": 1}
+
+        database = await get_database()
+        emails = await database.get_enabled_credential_emails()
+        if not emails:
+            return {"total": 0, "refreshed": 0, "failed": 0, "skipped": 0}
+
+        sem = asyncio.Semaphore(max(1, concurrency))
+
+        async def _refresh_one(target_email: str) -> bool:
+            async with sem:
+                try:
+                    models = await refresh_credential_models(target_email)
+                    return models is not None
+                except Exception as e:
+                    log.warning(f"[ANTIGRAVITY] 刷新凭证 {target_email} 模型列表异常: {e}")
+                    return False
+
+        results = await asyncio.gather(*(_refresh_one(e) for e in emails))
+        refreshed = sum(1 for ok in results if ok)
+        failed = len(emails) - refreshed
+        finished_ts = time.monotonic()
+        _last_models_refresh_ts = finished_ts
+        if refreshed > 0:
+            _last_models_refresh_success_ts = finished_ts
+
+        log.info(
+            f"[ANTIGRAVITY] 凭证模型列表刷新完成 ({reason}): "
+            f"成功 {refreshed}/{len(emails)}, 失败 {failed}"
+        )
+        return {"total": len(emails), "refreshed": refreshed, "failed": failed, "skipped": 0}
+
+
+async def _get_valid_credential_with_model_refresh(
+    model_name: Optional[str],
+    session_key: Optional[str],
+) -> Optional[Tuple[str, Dict[str, Any]]]:
+    """
+    选取可用凭证；若指定模型因旧 supported_models 缓存导致无候选凭证，
+    按冷却限制触发一次全量模型列表刷新后重试。
+    """
+    cred_result = await get_valid_credential(
+        model_name=model_name, session_key=session_key
+    )
+    if cred_result or not model_name:
+        return cred_result
+
+    before_success_ts = _last_models_refresh_success_ts
+    await refresh_all_enabled_credentials_models(
+        min_interval=_ON_DEMAND_MODEL_REFRESH_COOLDOWN,
+        reason=f"on-demand:{model_name}",
+    )
+    # 无论本次由当前请求还是并发等待的同批请求完成刷新，只要有凭证更新成功就重试一次
+    if _last_models_refresh_success_ts > before_success_ts:
+        cred_result = await get_valid_credential(
+            model_name=model_name, session_key=session_key
+        )
+    return cred_result
+
+
+async def _models_refresh_loop() -> None:
+    """后台循环：启动异步刷新一轮，随后按配置周期定期刷新所有启用凭证的模型列表。"""
+    try:
+        interval = await get_model_refresh_interval()
+        if interval <= 0:
+            log.info("[ANTIGRAVITY] 凭证模型列表自动刷新已禁用 (MODEL_REFRESH_INTERVAL<=0)")
+            return
+
+        log.info(f"[ANTIGRAVITY] 启动凭证模型列表自动刷新任务 (interval={interval}s)")
+        try:
+            await refresh_all_enabled_credentials_models(reason="startup")
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            log.warning(f"[ANTIGRAVITY] 启动刷新凭证模型列表异常: {e}")
+
+        while True:
+            interval = await get_model_refresh_interval()
+            if interval <= 0:
+                log.info("[ANTIGRAVITY] 凭证模型列表自动刷新已禁用，停止后台任务")
+                return
+            await asyncio.sleep(interval)
+            try:
+                await refresh_all_enabled_credentials_models(reason="scheduled")
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                log.warning(f"[ANTIGRAVITY] 定时刷新凭证模型列表异常: {e}")
+    except asyncio.CancelledError:
+        log.debug("[ANTIGRAVITY] 凭证模型列表自动刷新任务已取消")
+        raise
+
+
+def start_models_refresh_loop() -> asyncio.Task:
+    """启动凭证模型列表后台定时刷新任务（幂等）。"""
+    global _models_refresh_task
+    if _models_refresh_task is None or _models_refresh_task.done():
+        _models_refresh_task = asyncio.create_task(_models_refresh_loop())
+    return _models_refresh_task
+
+
+async def stop_models_refresh_loop() -> None:
+    """停止并等待凭证模型列表后台定时刷新任务退出。"""
+    global _models_refresh_task
+    task = _models_refresh_task
+    _models_refresh_task = None
+    if task is not None and not task.done():
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
 
 
 async def _handle_model_not_found_for_credential(email: str, model_name: str) -> None:

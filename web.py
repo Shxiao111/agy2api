@@ -62,11 +62,25 @@ async def lifespan(app: FastAPI):
         log.warning(f"会话凭证缓存初始化失败（使用内存后端）: {e}")
 
     # OAuth回调服务器将在需要时按需启动
+    # 启动凭证模型列表自动刷新后台任务（不阻塞服务启动）
+    try:
+        from src.api.antigravity import start_models_refresh_loop
+        start_models_refresh_loop()
+    except Exception as e:
+        log.warning(f"启动凭证模型列表自动刷新任务失败: {e}")
+
 
     yield
 
     # 清理资源
     log.info("开始关闭 AGY2API 主服务")
+
+    # 停止凭证模型列表自动刷新后台任务
+    try:
+        from src.api.antigravity import stop_models_refresh_loop
+        await stop_models_refresh_loop()
+    except Exception as e:
+        log.debug(f"停止凭证模型列表自动刷新任务时出错: {e}")
 
     # 关闭凭证管理器与数据库
     try:

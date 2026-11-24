@@ -50,6 +50,7 @@ ENV_MAPPINGS = {
     "REQUEST_LOG_ENABLED": "request_log_enabled",
     "REQUEST_LOG_ERROR_CODES": "request_log_error_codes",
     "CREDENTIAL_SELECT_MODE": "credential_select_mode",
+    "MODEL_REFRESH_INTERVAL": "model_refresh_interval",
     "HOST": "host",
     "PORT": "port",
     "API_PASSWORD": "api_password",
@@ -809,3 +810,23 @@ async def get_antigravity_api_url() -> str:
             "ANTIGRAVITY_API_URL",
         )
     )
+
+
+async def get_model_refresh_interval() -> int:
+    """
+    Get automatic credential model-list refresh interval in seconds.
+
+    定时刷新启用凭证 supported_models 的周期（秒）；设为 0 表示关闭后台定时刷新。
+
+    Environment variable: MODEL_REFRESH_INTERVAL
+    Database config key: model_refresh_interval
+    Default: 3600
+    """
+    val = await get_config_value(
+        "model_refresh_interval", 3600, "MODEL_REFRESH_INTERVAL"
+    )
+    try:
+        seconds = int(float(val))
+    except (TypeError, ValueError):
+        return 3600
+    return max(0, seconds)
