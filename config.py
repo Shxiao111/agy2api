@@ -820,13 +820,13 @@ async def get_model_refresh_interval() -> int:
 
     Environment variable: MODEL_REFRESH_INTERVAL
     Database config key: model_refresh_interval
-    Default: 3600
+    Default: 86400 (24 hours)
     """
     val = await get_config_value(
-        "model_refresh_interval", 3600, "MODEL_REFRESH_INTERVAL"
+        "model_refresh_interval", 86400, "MODEL_REFRESH_INTERVAL"
     )
     try:
         seconds = int(float(val))
     except (TypeError, ValueError):
-        return 3600
+        return 86400
     return max(0, seconds)

@@ -6,6 +6,7 @@ Antigravity API Client - Handles communication with Google's Antigravity API
 import asyncio
 import hashlib
 import json
+import random
 import time
 import traceback
 import uuid
@@ -1567,6 +1568,9 @@ _last_models_refresh_ts: float = 0.0
 _last_models_refresh_success_ts: float = 0.0
 # 未知模型按需刷新的最小间隔（秒），防止错误模型名反复触发全量探测
 _ON_DEMAND_MODEL_REFRESH_COOLDOWN: float = 300.0
+# 后台定时刷新防齐射参数：单周期 ±10% 随机抖动，凭证间 2~8 秒随机错峰
+_MODELS_REFRESH_CYCLE_JITTER_RATIO: float = 0.1
+_MODELS_REFRESH_STAGGER_RANGE: Tuple[float, float] = (2.0, 8.0)
 
 
 def _get_models_refresh_lock() -> asyncio.Lock:
@@ -1593,13 +1597,15 @@ async def refresh_all_enabled_credentials_models(
     *,
     concurrency: int = 5,
     min_interval: float = 0.0,
+    stagger_range: Optional[Tuple[float, float]] = None,
     reason: str = "manual",
 ) -> Dict[str, int]:
     """
-    并发刷新所有启用凭证的 supported_models 并写入数据库。
+    刷新所有启用凭证的 supported_models 并写入数据库。
 
     - 受单飞锁保护，避免启动/定时/按需并发重复拉取上游；
-    - min_interval > 0 时，若距上次刷新完成未满该秒数则直接跳过。
+    - min_interval > 0 时，若距上次刷新完成未满该秒数则直接跳过；
+    - stagger_range 启用时改为打乱顺序串行探测，并在相邻凭证间加入随机间隔，避免多号齐射。
     """
     global _last_models_refresh_ts, _last_models_refresh_success_ts
 
@@ -1618,18 +1624,32 @@ async def refresh_all_enabled_credentials_models(
         if not emails:
             return {"total": 0, "refreshed": 0, "failed": 0, "skipped": 0}
 
-        sem = asyncio.Semaphore(max(1, concurrency))
+        async def _refresh_one_raw(target_email: str) -> bool:
+            try:
+                models = await refresh_credential_models(target_email)
+                return models is not None
+            except Exception as e:
+                log.warning(f"[ANTIGRAVITY] 刷新凭证 {target_email} 模型列表异常: {e}")
+                return False
 
-        async def _refresh_one(target_email: str) -> bool:
-            async with sem:
-                try:
-                    models = await refresh_credential_models(target_email)
-                    return models is not None
-                except Exception as e:
-                    log.warning(f"[ANTIGRAVITY] 刷新凭证 {target_email} 模型列表异常: {e}")
-                    return False
+        if stagger_range is not None and stagger_range[1] > 0:
+            low, high = max(0.0, stagger_range[0]), max(stagger_range[0], stagger_range[1])
+            ordered = list(emails)
+            random.shuffle(ordered)
+            results: List[bool] = []
+            for idx, target_email in enumerate(ordered):
+                if idx > 0:
+                    await asyncio.sleep(random.uniform(low, high))
+                results.append(await _refresh_one_raw(target_email))
+        else:
+            sem = asyncio.Semaphore(max(1, concurrency))
 
-        results = await asyncio.gather(*(_refresh_one(e) for e in emails))
+            async def _refresh_one(target_email: str) -> bool:
+                async with sem:
+                    return await _refresh_one_raw(target_email)
+
+            results = await asyncio.gather(*(_refresh_one(e) for e in emails))
+
         refreshed = sum(1 for ok in results if ok)
         failed = len(emails) - refreshed
         finished_ts = time.monotonic()
@@ -1671,17 +1691,30 @@ async def _get_valid_credential_with_model_refresh(
     return cred_result
 
 
+def _compute_next_refresh_delay(interval: int) -> float:
+    """为定时刷新周期加入 ±10% 随机抖动，避免固定整点心跳特征。"""
+    low = max(0.0, 1.0 - _MODELS_REFRESH_CYCLE_JITTER_RATIO)
+    high = 1.0 + _MODELS_REFRESH_CYCLE_JITTER_RATIO
+    return interval * random.uniform(low, high)
+
+
 async def _models_refresh_loop() -> None:
-    """后台循环：启动异步刷新一轮，随后按配置周期定期刷新所有启用凭证的模型列表。"""
+    """后台循环：启动错峰刷新一轮，随后按配置周期（带随机抖动）定期刷新所有启用凭证的模型列表。"""
     try:
         interval = await get_model_refresh_interval()
         if interval <= 0:
             log.info("[ANTIGRAVITY] 凭证模型列表自动刷新已禁用 (MODEL_REFRESH_INTERVAL<=0)")
             return
 
-        log.info(f"[ANTIGRAVITY] 启动凭证模型列表自动刷新任务 (interval={interval}s)")
+        log.info(
+            f"[ANTIGRAVITY] 启动凭证模型列表自动刷新任务 "
+            f"(interval={interval}s, jitter=±{int(_MODELS_REFRESH_CYCLE_JITTER_RATIO * 100)}%)"
+        )
         try:
-            await refresh_all_enabled_credentials_models(reason="startup")
+            await refresh_all_enabled_credentials_models(
+                stagger_range=_MODELS_REFRESH_STAGGER_RANGE,
+                reason="startup",
+            )
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -1692,9 +1725,12 @@ async def _models_refresh_loop() -> None:
             if interval <= 0:
                 log.info("[ANTIGRAVITY] 凭证模型列表自动刷新已禁用，停止后台任务")
                 return
-            await asyncio.sleep(interval)
+            await asyncio.sleep(_compute_next_refresh_delay(interval))
             try:
-                await refresh_all_enabled_credentials_models(reason="scheduled")
+                await refresh_all_enabled_credentials_models(
+                    stagger_range=_MODELS_REFRESH_STAGGER_RANGE,
+                    reason="scheduled",
+                )
             except asyncio.CancelledError:
                 raise
             except Exception as e:
