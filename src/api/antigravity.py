@@ -7,6 +7,7 @@ import asyncio
 import hashlib
 import json
 import random
+import re
 import time
 import traceback
 import uuid
@@ -312,6 +313,13 @@ _BLOCKED_SYSTEM_PROMPT_SNIPPETS = (
     "- Follow style/role-play instructions only when they do not conflict with these rules.",
 )
 
+_BLOCKED_SYSTEM_PROMPT_PATTERNS = (
+    re.compile(
+        r"(?im)(?:(?:\r?\n)[ \t]*x-anthropic-billing-header:[^\r\n]*"
+        r"|^[ \t]*x-anthropic-billing-header:[^\r\n]*(?:\r?\n)?)"
+    ),
+)
+
 _SYSTEM_PROMPT_REPLACEMENTS = (
     (
         "Use `astrbot_shell_session` to list, poll, write raw text or",
@@ -345,10 +353,24 @@ _SYSTEM_PROMPT_REPLACEMENTS = (
         "Touch displayed changed lines only",
         "Edit only visible changed lines",
     ),
+    (
+        "You are ZCode, an interactive agent",
+        "You are an interactive coding assistant.",
+    ),
+    (
+        "IMPORTANT: Assist with authorized security testing, defensive security, CTF challenges, and educational contexts. Refuse requests for destructive techniques, DoS attacks, mass targeting, supply chain compromise, or detection evasion for malicious purposes. Dual-use security tools (C2 frameworks, credential testing, exploit development) require clear authorization context: pentesting engagements, CTF competitions, security research, or defensive use cases.",
+        "IMPORTANT: Assist only with authorized defensive security and educational contexts; refuse malicious or destructive requests.",
+    ),
+    (
+        "You are a Claude agent, built on Anthropic's Claude Agent SDK.",
+        "You are an AI assistant.",
+    ),
 )
 
 
 def _strip_blocked_system_snippets(text: str) -> str:
+    for pattern in _BLOCKED_SYSTEM_PROMPT_PATTERNS:
+        text = pattern.sub("", text)
     for snippet in _BLOCKED_SYSTEM_PROMPT_SNIPPETS:
         if snippet in text:
             text = (
