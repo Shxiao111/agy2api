@@ -629,6 +629,45 @@ _UPSTREAM_ALIASES: Dict[str, str] = {
     # gemini-3.1-pro-* 已从上游模型列表下线，别名已删除
 }
 
+# Antigravity OpenAI 网关会剥离思考档位后缀（如 gemini-4-carbon + reasoning_effort=high），
+# 上游 Antigravity 后端只接受带档位后缀的 ID。
+_GEMINI4_BARE_TIERS: Dict[str, Tuple[str, ...]] = {
+    "gemini-4-hydrogen": ("low", "medium", "high", "xhigh"),
+    "gemini-4-neon": ("low", "medium", "high", "xhigh"),
+    "gemini-4-carbon": ("low", "medium", "high"),
+    "gemini-4-argon": ("low", "medium", "high"),
+}
+
+_EFFORT_ALIASES: Dict[str, str] = {
+    "minimal": "low",
+    "low": "low",
+    "med": "medium",
+    "medium": "medium",
+    "high": "high",
+    "xhigh": "xhigh",
+    "extra": "xhigh",
+    "extra_high": "xhigh",
+    "extra-high": "xhigh",
+    "max": "xhigh",
+}
+
+
+def _resolve_gemini4_upstream(model: str, thinking_level: Optional[str] = None) -> str:
+    lower = model.lower()
+    if lower in _UPSTREAM_ALIASES:
+        return _UPSTREAM_ALIASES[lower]
+    tiers = _GEMINI4_BARE_TIERS.get(lower)
+    if not tiers:
+        return model
+    effort = (
+        _EFFORT_ALIASES.get(thinking_level.strip().lower(), "high")
+        if isinstance(thinking_level, str) and thinking_level.strip()
+        else "high"
+    )
+    if effort not in tiers:
+        effort = "high"
+    return f"{lower}-{effort}"
+
 
 async def _get_model_rewrite_rules():
     """读取生效的模型名复写规则；未启用时返回 None"""
@@ -636,7 +675,7 @@ async def _get_model_rewrite_rules():
     return rules if enabled and rules else None
 
 
-def resolve_profile(model: str) -> ModelProfile:
+def resolve_profile(model: str, thinking_level: Optional[str] = None) -> ModelProfile:
     """
     按关键词匹配模型，自上而下第一个命中的规则生效:
 
@@ -645,7 +684,7 @@ def resolve_profile(model: str) -> ModelProfile:
       claude-opus-4-6   映射到 claude-opus-4-6-thinking
       claude-sonnet-4-6-thinking    映射到 claude-sonnet-4-6
       claude (其他)  原样透传
-      gemini-4*             (如 gemini-4-argon-low/-medium/-high) 思考深度由模型 ID 后缀决定，原样透传
+      gemini-4*             (如 gemini-4-argon-low/-medium/-high) 思考深度由模型 ID 后缀决定；裸名按 thinking_level 补全（默认 -high）
       gemini-3* / *-agent   思考深度由模型 ID (-low/-medium/-high/-tiered/-extra-low) 决定
       其他  名字含 think 才发 thinkingBudget，原样透传
     """
@@ -670,7 +709,7 @@ def resolve_profile(model: str) -> ModelProfile:
         return ModelProfile("claude", upstream, think)
 
     if "gemini-4" in lower:
-        return ModelProfile("gemini4", _UPSTREAM_ALIASES.get(lower, model), "route")
+        return ModelProfile("gemini4", _resolve_gemini4_upstream(model, thinking_level), "route")
 
     if "gemini-3" in lower or lower.endswith("-agent"):
         return ModelProfile("gemini3", _UPSTREAM_ALIASES.get(lower, model), "route")
@@ -1146,7 +1185,16 @@ async def normalize_antigravity_request(
             print(f"[ANTIGRAVITY] 模型名复写: {model} -> {rewritten}", flush=True)
         model = rewritten
 
-    profile = resolve_profile(model)
+    thinking_level = result.pop("_thinking_level", None)
+    if not thinking_level:
+        raw_tc = (
+            generation_config.get("thinkingConfig")
+            or result.get("thinkingConfig")
+            or result.get("thinking_config")
+        )
+        if isinstance(raw_tc, dict):
+            thinking_level = raw_tc.get("thinkingLevel")
+    profile = resolve_profile(model, thinking_level=thinking_level)
 
     # ========== 0. 敏感词过滤 ==========
     # 在所有内容处理之前应用：命中面板配置的敏感词（大小写敏感）直接替换为空，

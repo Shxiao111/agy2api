@@ -83,17 +83,25 @@ class OpenAIChatMessage(BaseModel):
 
 
 class OpenAIChatCompletionRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
     model: str
     messages: List[OpenAIChatMessage]
     temperature: Optional[float] = None
     top_p: Optional[float] = None
+    top_k: Optional[int] = None
     max_tokens: Optional[int] = None
+    max_completion_tokens: Optional[int] = None
     stream: bool = False
     tools: Optional[List[OpenAITool]] = None
     tool_choice: Optional[Any] = None
-    stop: Optional[List[str]] = None
+    stop: Optional[Any] = None
     frequency_penalty: Optional[float] = None
     presence_penalty: Optional[float] = None
+    n: Optional[int] = None
+    seed: Optional[int] = None
+    response_format: Optional[Dict[str, Any]] = None
+    reasoning_effort: Optional[str] = None
     user: Optional[str] = None
 
 

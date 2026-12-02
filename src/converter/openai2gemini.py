@@ -1483,6 +1483,13 @@ async def convert_openai_to_gemini_request(openai_request: Dict[str, Any]) -> Di
     if "systemInstruction" in openai_request:
         gemini_request["systemInstruction"] = openai_request["systemInstruction"]
 
+    # 透传 OpenAI reasoning_effort / reasoning.effort 供 normalize_antigravity_request 解析裸 Gemini 4 档位
+    effort = openai_request.get("reasoning_effort")
+    if not effort and isinstance(openai_request.get("reasoning"), dict):
+        effort = openai_request["reasoning"].get("effort")
+    if isinstance(effort, str) and effort.strip():
+        gemini_request["_thinking_level"] = effort.strip()
+
     # 处理工具 - 传递 model 参数以便根据模型类型选择清理策略
     if "tools" in openai_request and openai_request["tools"]:
         gemini_request["tools"] = convert_openai_tools_to_gemini(openai_request["tools"], model)
